@@ -38,6 +38,13 @@ exp_params = dict(
     diffusion_beta_end = 0.02, # final value of beta
     scheduler = 'linear', # linear or quad
 
+    # Sampling-side watermark for the aggregated federated model.  This is
+    # TabWak's paired-sign idea adapted to FedTabDiff's mixed-type latent space.
+    # Set to 'none', 'tabwak', or 'gs'; keep the key private to the model owner.
+    watermark_method = 'none',
+    watermark_key = 217,
+    watermark_sampler = 'ddim',
+    # {'ddim', 'bdia'}
     # federated parameters
     server_rounds = 100, # number of server rounds
     client_rounds = 10, # number of client rounds
@@ -123,6 +130,8 @@ exp_params['num_scaler'] = num_scaler
 exp_params['num_attrs'] = num_attrs
 exp_params['cat_attrs'] = cat_attrs
 exp_params['label_encoder'] = label_encoder
+exp_params['class_encoder'] = class_encoder
+exp_params['label_name'] = label_name
 
 # init torch tensors
 train_num_torch = torch.FloatTensor(train_num_scaled)
@@ -205,7 +214,7 @@ strategy = FedAvg(**strategy_params) # FedAvg is the default strategy
 
 # Specify client resources if you need GPU (defaults to 1 CPU and 0 GPU)
 client_resources = None
-if exp_params['device'] == 'cuda':
+if exp_params['device'].type == 'cuda':
     client_resources = {"num_gpus": 1, "num_cpus": 4}
 
 #################### Start simulation ###################
@@ -222,6 +231,11 @@ hist = fl.simulation.start_simulation(
 # print fidelity scores
 print('Fidelity scores:')
 print(hist.metrics_centralized['fidelity'])
+print('Utility scores:')
+print(hist.metrics_centralized.get('utility', []))
+print('Coverage scores:')
+print(hist.metrics_centralized.get('coverage', []))
+
 
 # plot fidelity scores
 sns.set_theme(style="darkgrid")

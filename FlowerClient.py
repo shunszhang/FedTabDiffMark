@@ -58,6 +58,7 @@ class FlowerClient(fl.client.NumPyClient):
         n_samples = len(self.train_loader.dataset)
         log(INFO, f"[Client {self.cid}] fit, server round: {server_round}, n_samples: {n_samples}")
         set_parameters(self.synthesizer, parameters)
+
         loss = self.train_epochs_fn(
             synthesizer=self.synthesizer,
             diffuser=self.diffuser,
@@ -92,6 +93,9 @@ class FlowerClient(fl.client.NumPyClient):
             log(INFO, f"[Client {self.cid}] evaluate, server round: {server_round}, n_samples: {n_samples}")
             # initialize model
             set_parameters(self.synthesizer, parameters)
+
+            self.synthesizer = self.synthesizer.to(self.device)
+            self.synthesizer.eval()
 
             # get test set and label
             test_set, test_label = self.test_loader
@@ -130,16 +134,17 @@ class FlowerClient(fl.client.NumPyClient):
         return loss, n_samples, fidelity_score
 
 def get_client_fn(train_loaders, test_loaders, exp_params):
-    """Return a function to construct a client.
-    The VirtualClientEngine will execute this function whenever a client is sampled by
-    the strategy to participate.
-    
+    """
+    返回一个用于构造客户端的函数。
+
+    当策略采样到客户端参与训练时，VirtualClientEngine将执行此函数。
     Args:
-        train_loaders (torch.utils.data.DataLoader): train data loader
-        test_loaders (torch.utils.data.DataLoader): test data loader
-        exp_params (dict): experiment parameters
+        train_loaders: 训练数据加载器列表
+        test_loaders: 测试数据加载器列表
+        exp_params: 实验参数字典
+
     Returns:
-        function to construct a client
+        用于构造客户端的函数
     """
     def client_fn(context: fl.common.Context) -> fl.client.Client:
         log(INFO, f"Client {context.node_config['partition-id']} is created.")

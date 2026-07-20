@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from flwr.common.logger import log
 from logging import INFO, DEBUG
-
+from watermark import watermark_noise
 
 def init_model(exp_params):
     """ Initialize model
@@ -32,12 +32,15 @@ def init_model(exp_params):
         n_classes=exp_params['n_classes'],
         embedding_learned=False
     )
+    device = torch.device(exp_params['device'])
+    synthesizer = synthesizer.to(device)
+
     # define diffuser
     diffuser = BaseDiffuser(
         total_steps=exp_params['diffusion_steps'],
         beta_start=exp_params['diffusion_beta_start'],
         beta_end=exp_params['diffusion_beta_end'],
-        device=exp_params['device'],
+        device=device,
         scheduler=exp_params['scheduler'])
 
     return synthesizer, diffuser
@@ -133,7 +136,11 @@ def generate_samples(
         encoded_dim,
         last_diff_step,
         n_samples=None, 
-        label=None
+        label=None,
+        watermark_method="none",
+        watermark_key=217,
+        return_initial_noise=False,
+        sampler="ddpm",
     ):
     """ Generation of samples. 
         For unconditional sampling use n_samples, for conditional sampling provide label.
@@ -156,11 +163,37 @@ def generate_samples(
     if label is not None:
         n_samples = len(label)
         
-    # initialize noise
+    # Watermarking is deliberately a sampling-side operation: only the server
+    # (or another authorized model owner) needs the key, and client training and
+    # FedAvg aggregation remain unchanged.
+
     z_norm = torch.randn((n_samples, encoded_dim)).float()
 
-    label = label.to(device)
+    if watermark_method.lower() == 'none':
+        watermark_metadata = {
+            'method': 'none',
+            'key': int(watermark_key),
+            'paired_dim': 0,
+        }
+    else:
+        z_norm, watermark_metadata = watermark_noise(
+            z_norm, method=watermark_method, key=watermark_key
+        )
     z_norm = z_norm.to(device)
+    initial_noise = z_norm.detach().clone() if return_initial_noise else None
+
+    if label is not None:
+        label = label.to(device)
+
+    sampler = sampler.lower()
+    if sampler == 'dia':
+        sampler = 'bdia'
+    if sampler not in {'ddpm', 'ddim', 'bdia'}:
+        raise ValueError("sampler must be one of: ddpm, ddim, bdia")
+
+    synthesizer.eval()
+
+    z_pairs = [z_norm, z_norm] if sampler == 'bdia' else None
 
     # iterate over diffusion steps
     pbar = tqdm(iterable=reversed(range(0, last_diff_step)))
@@ -175,8 +208,140 @@ def generate_samples(
         # conduct forward encoder/decoder pass
         model_out = synthesizer(z_norm, t, label)
 
+        model_input = z_pairs[1] if sampler == 'bdia' else z_norm
+        model_out = synthesizer(model_input, t, label)
+
         # reverse diffusion step, i.e. noise removal
-        z_norm = diffuser.p_sample_gauss(model_out, z_norm, t)
+        if sampler == 'bdia':
+            if i == last_diff_step - 1:
+                z_pairs[1] = diffuser.ddim_sample_step(model_out, z_pairs[0], t)
+            else:
+                previous_sample = diffuser.bdia_sample_step(model_out, z_pairs, t)
+                z_pairs[0] = z_pairs[1]
+                z_pairs[1] = previous_sample
+        elif sampler == 'ddim':
+            z_norm = diffuser.ddim_sample_step(model_out, z_norm, t)
+        else:
+            z_norm = diffuser.p_sample_gauss(model_out, z_norm, t)
+
+    if sampler == 'bdia':
+        z_norm = z_pairs[0]
+
+    if return_initial_noise:
+        return z_norm, initial_noise, watermark_metadata
+    return z_norm
+
+
+@torch.no_grad()
+def invert_published_samples(
+        samples,
+        synthesizer,
+        diffuser,
+        last_diff_step,
+        num_attrs=None,
+        cat_attrs=None,
+        num_scaler=None,
+        label_encoder=None,
+        class_encoder=None,
+        label_column=None,
+        labels=None,
+        sampler='ddim',
+        latents_aux=None,
+    ):
+    """Recover approximate initial DDIM noise from a table or latent tensor.
+
+    A tensor input is intended only for inversion diagnostics before table
+    decoding. Published-table inversion requires the conditional label column.
+    """
+    device = next(synthesizer.parameters()).device
+    if isinstance(samples, torch.Tensor):
+        if labels is None:
+            raise ValueError(
+                "Latent-tensor inversion requires the generation labels via 'labels'."
+            )
+        z_norm = samples.detach().to(device=device, dtype=torch.float32)
+        labels = torch.as_tensor(labels, dtype=torch.long, device=device)
+    else:
+        required_args = {
+            'num_attrs': num_attrs,
+            'cat_attrs': cat_attrs,
+            'num_scaler': num_scaler,
+            'label_encoder': label_encoder,
+            'class_encoder': class_encoder,
+            'label_column': label_column,
+        }
+        missing_args = [name for name, value in required_args.items() if value is None]
+        if missing_args:
+            raise ValueError(
+                f"Table inversion requires: {', '.join(missing_args)}"
+            )
+        if label_column not in samples.columns:
+            raise ValueError(
+                f"Published samples must include the conditional label column '{label_column}'"
+            )
+
+        numeric_values = num_scaler.transform(samples[num_attrs])
+        numeric_latent = torch.as_tensor(
+            numeric_values,
+            dtype=torch.float32,
+            device=device,
+        )
+        categorical_tokens = samples[cat_attrs].astype(str).apply(label_encoder.transform)
+        categorical_tokens = torch.as_tensor(
+            categorical_tokens.values,
+            dtype=torch.long,
+            device=device,
+        )
+        categorical_latent = synthesizer.embed_categorical(categorical_tokens)
+        z_norm = torch.cat((categorical_latent, numeric_latent), dim=1)
+        labels = class_encoder.transform(samples[label_column].fillna('NA'))
+        labels = torch.as_tensor(labels, dtype=torch.long, device=device)
+
+    if z_norm.shape[0] != labels.shape[0]:
+        raise ValueError("The number of latent samples and labels must match.")
+
+    sampler = sampler.lower()
+    if sampler == 'dia':
+        sampler = 'bdia'
+    if sampler not in {'ddim', 'bdia'}:
+        raise ValueError("inversion sampler must be one of: ddim, bdia")
+
+    if latents_aux is not None:
+        latents_aux = torch.as_tensor(
+            latents_aux,
+            dtype=torch.float32,
+            device=device,
+        )
+        if latents_aux.shape != z_norm.shape:
+            raise ValueError("latents_aux must have the same shape as samples")
+
+    synthesizer.eval()
+    pbar = tqdm(iterable=range(0, last_diff_step - 1))
+    z_pairs = None
+    for step in pbar:
+        pbar.set_description(f"INVERSION STEP: {step:4d}")
+        timesteps = torch.full(
+            (len(samples),),
+            step,
+            dtype=torch.long,
+            device=device,
+        )
+        
+        if sampler == 'bdia':
+            if step == 0:
+                z_pairs = [z_norm if latents_aux is None else latents_aux, z_norm]
+                continue
+            model_out = synthesizer(z_pairs[1], timesteps, labels)
+            next_sample = diffuser.bdia_inverse_step(model_out, z_pairs, timesteps)
+            z_pairs[0] = z_pairs[1]
+            z_pairs[1] = next_sample
+        else:
+            model_out = synthesizer(z_norm, timesteps, labels)
+            z_norm = diffuser.ddim_inverse_step(model_out, z_norm, timesteps)
+
+    if sampler == 'bdia':
+        z_norm = z_pairs[1]
+
 
     return z_norm
 

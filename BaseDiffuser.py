@@ -107,3 +107,82 @@ class BaseDiffuser(object):
         z_norm = model_mean + (epsilon_t * random_noise)
 
         return z_norm
+
+
+    def ddim_sample_step(self, model_out, z_norm, t):
+        """Take one deterministic DDIM step from x_t to x_{t-1}."""
+        alpha_hat_t = self.alphas_hat[t][:, None]
+        alpha_hat_previous = torch.ones_like(alpha_hat_t)
+        nonzero_timesteps = t > 0
+        alpha_hat_previous[nonzero_timesteps] = self.alphas_hat[
+            t[nonzero_timesteps] - 1
+        ][:, None]
+        predicted_x0 = (
+            z_norm - torch.sqrt(1 - alpha_hat_t) * model_out
+        ) / torch.sqrt(alpha_hat_t)
+        return (
+            torch.sqrt(alpha_hat_previous) * predicted_x0
+            + torch.sqrt(1 - alpha_hat_previous) * model_out
+        )
+
+    def ddim_inverse_step(self, model_out, z_norm, t):
+        """Take one deterministic DDIM inversion step from x_t to x_{t+1}."""
+        alpha_hat_t = self.alphas_hat[t][:, None]
+        alpha_hat_next = self.alphas_hat[t + 1][:, None]
+        predicted_x0 = (
+            z_norm - torch.sqrt(1 - alpha_hat_t) * model_out
+        ) / torch.sqrt(alpha_hat_t)
+        return (
+            torch.sqrt(alpha_hat_next) * predicted_x0
+            + torch.sqrt(1 - alpha_hat_next) * model_out
+        )
+
+    def _bdia_coefficients(self, t):
+        alpha_hat_t = self.alphas_hat[t][:, None]
+        alpha_hat_previous = torch.ones_like(alpha_hat_t)
+        nonzero_timesteps = t > 0
+        alpha_hat_previous[nonzero_timesteps] = self.alphas_hat[
+            t[nonzero_timesteps] - 1
+        ][:, None]
+        alpha_hat_next = self.alphas_hat[t + 1][:, None]
+
+        a_t = torch.sqrt(alpha_hat_previous / alpha_hat_t)
+        b_t = torch.sqrt(1 - alpha_hat_previous) - (
+            torch.sqrt(alpha_hat_previous * (1 - alpha_hat_t))
+            / torch.sqrt(alpha_hat_t)
+        )
+        a_t_plus_1 = torch.sqrt(alpha_hat_t / alpha_hat_next)
+        b_t_plus_1 = torch.sqrt(1 - alpha_hat_t) - (
+            torch.sqrt(alpha_hat_t * (1 - alpha_hat_next))
+            / torch.sqrt(alpha_hat_next)
+        )
+        return a_t, b_t, a_t_plus_1, b_t_plus_1
+
+    def bdia_sample_step(self, model_out, z_pairs, t):
+        """Take one TabWak BDIA-DDIM step from [x_{t+1}, x_t] to x_{t-1}."""
+        if len(z_pairs) != 2:
+            raise ValueError("BDIA sampling requires a pair [x_{t+1}, x_t]")
+        a_t, b_t, a_t_plus_1, b_t_plus_1 = self._bdia_coefficients(t)
+        first_term = z_pairs[0]
+        second_term = (
+            (1 / a_t_plus_1 - 1) * z_pairs[1]
+            - b_t_plus_1 / a_t_plus_1 * model_out
+        )
+        third_term = (a_t - 1) * z_pairs[1] + b_t * model_out
+        return first_term - second_term + third_term
+
+    def bdia_inverse_step(self, model_out, z_pairs, t):
+        """Take one TabWak BDIA-DDIM reverse step from [x_{t-1}, x_t] to x_{t+1}."""
+        if len(z_pairs) != 2:
+            raise ValueError("BDIA inversion requires a pair [x_{t-1}, x_t]")
+        a_t, b_t, a_t_plus_1, b_t_plus_1 = self._bdia_coefficients(t)
+        first_term = z_pairs[0]
+        second_term = a_t * z_pairs[1] + b_t * model_out
+        third_term = (
+            z_pairs[1] / a_t_plus_1
+            - b_t_plus_1 / a_t_plus_1 * model_out
+        )
+        return first_term - second_term + third_term
+    
+
+    
